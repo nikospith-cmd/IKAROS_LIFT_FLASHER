@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>STM32 Web Flasher</title>
+
+<style>
+body{background:#0f172a;color:#e2e8f0;font-family:Consolas;text-align:center}
+button{padding:10px 15px;margin:5px;background:#1e293b;color:white;border:1px solid #334155;border-radius:6px}
+button:hover{background:#334155}
+.log{width:90%;height:220px;background:black;color:#00ff88;margin:15px auto;padding:10px;overflow:auto;text-align:left}
+progress{width:80%;height:20px}
+</style>
+</head>
+
+<body>
+
+<h2>STM32 Web Flasher</h2>
+
+<button onclick="connect()">Open Port</button>
+<button onclick="openFile()">Open File</button>
+<button onclick="flash()">Flash</button>
+<button onclick="resetMCU()">Reset</button>
+
+<br><br>
+<progress id="progress" value="0" max="100"></progress>
+
+<div id="log" class="log"></div>
+
+<script>
+
+const ACK=0x79;
+const NACK=0x1F;
+const INIT=0x7F;
+const CMD_ERASE=0x43;
+const CMD_WRITE=0x31;
+const CMD_GO=0x21;
+const CHUNK_SIZE=256;
+let START_ADDR=0x08000000;
+
+let port,reader,writer,fileData;
+
+function log(msg){
+    let el=document.getElementById("log");
+    el.innerHTML+=msg+"<br>";
+    el.scrollTop=el.scrollHeight;
+}
+
+async function connect(){
+    port=await navigator.serial.requestPort();
+    await port.open({baudRate:115200,dataBits:8,stopBits:1,parity:"even"});
+    writer=port.writable.getWriter();
+    reader=port.readable.getReader();
+    log("✔ Port Opened 115200 8E1");
+}
+
+async function openFile(){
+    let input=document.createElement("input");
+    input.type="file";
+    input.accept=".bin";
+    input.onchange=async e=>{
+        let file=e.target.files[0];
+        fileData=new Uint8Array(await file.arrayBuffer());
+        log("File loaded: "+fileData.length+" bytes");
+    };
+    input.click();
+}
+
+async function waitAck(timeout=1000){
+    let start=Date.now();
+    while(Date.now()-start<timeout){
+        const {value}=await reader.read();
+        if(value){
+            if(value[0]===ACK) return true;
+            if(value[0]===NACK) return false;
+        }
+    }
+    return false;
+}
+
+async function sendCommand(cmd){
+    await writer.write(new Uint8Array([cmd,cmd^0xFF]));
+    return await waitAck();
+}
+
+async function enterBootloader(){
+    // BOOT0 HIGH (inverted logic)
+    await port.setSignals({dataTerminalReady:false});
+    await sleep(500);
+    // RESET LOW
+    await port.setSignals({requestToSend:true});
+    await sleep(300);
+    // RESET HIGH
+    await port.setSignals({requestToSend:false});
+    await sleep(500);
+}
+
+async function flash(){
+
+    if(!fileData){
+        log("Load file first");
+        return;
+    }
+
+    log("Entering Bootloader...");
+    await enterBootloader();
+
+    // ΔΩΣΕ ΧΡΟΝΟ ΣΤΟ UART ΝΑ ΣΤΑΘΕΡΟΠΟΙΗΘΕΙ
+    await sleep(200);
+
+    // Καθάρισε παλιά streams
+    if(writer){
+        try{ writer.releaseLock(); }catch{}
+        writer = null;
+    }
+
+    if(reader){
+        try{ reader.cancel(); }catch{}
+        try{ reader.releaseLock(); }catch{}
+        reader = null;
+    }
+
+    await sleep(50);
+
+    // ΠΑΡΕ ΝΕΑ streams
+    writer = port.writable.getWriter();
+    reader = port.readable.getReader();
+
+    log("Sending INIT...");
+    await writer.write(new Uint8Array([INIT]));
+
+    if(!(await waitAck())){
+        log("❌ No INIT ACK");
+        return;
+    }
+
+    log("✔ Bootloader Ready");
+//===============================================================
+    // PARTIAL ERASE (DO NOT ERASE LAST 2 PAGES)
+log("Partial Erasing...");
+
+// Send ERASE command
+if(!(await sendCommand(CMD_ERASE))){
+    log("Erase cmd fail");
+    return;
+}
+
+// F107: 2KB pages
+const PAGE_SIZE = 2048;
+const MAX_PAGES = 126; // DO NOT erase pages 126 & 127
+
+let firmwareSize = fileData.length;
+let neededPages = Math.ceil(firmwareSize / PAGE_SIZE);
+
+if(neededPages > MAX_PAGES)
+    neededPages = MAX_PAGES;
+
+// Protocol:
+// [N] (number of pages - 1)
+// page0, page1, ..., pageN
+// checksum (XOR of all bytes)
+
+let count = neededPages - 1;
+let checksum = count;
+
+let erasePacket = new Uint8Array(2 + neededPages);
+
+erasePacket[0] = count;
+
+for(let p=0; p<neededPages; p++){
+    erasePacket[1 + p] = p;
+    checksum ^= p;
+}
+
+erasePacket[1 + neededPages] = checksum;
+
+await writer.write(erasePacket);
+
+if(!(await waitAck(5000))){
+    log("Partial erase failed");
+    return;
+}
+
+log("Partial Erase OK");
+//===============================================================
+    let addr=START_ADDR;
+    let total=fileData.length;
+    let sent=0;
+
+   while(sent < total){
+
+    let chunk = fileData.slice(sent, sent + CHUNK_SIZE);
+    let size = chunk.length;
+
+    // WRITE CMD
+    if(!(await sendCommand(CMD_WRITE))){
+        log("Write cmd fail");
+        return;
+    }
+
+    // ADDRESS
+    let a = new Uint8Array(5);
+    a[0]=(addr>>24)&0xFF;
+    a[1]=(addr>>16)&0xFF;
+    a[2]=(addr>>8)&0xFF;
+    a[3]=(addr)&0xFF;
+    a[4]=a[0]^a[1]^a[2]^a[3];
+
+    await writer.write(a);
+    if(!(await waitAck())){
+        log("Addr fail");
+        return;
+    }
+
+    // DATA BLOCK
+    let block = new Uint8Array(size + 2);
+    block[0] = size - 1;
+    block.set(chunk, 1);
+
+    let checksum = block[0];
+    for(let i=1;i<=size;i++) checksum ^= block[i];
+
+    block[size+1] = checksum;
+
+    await writer.write(block);
+    if(!(await waitAck())){
+        log("Data fail");
+        return;
+    }
+
+    sent += size;
+    addr += size;
+
+    let percent=Math.floor(sent*100/total);
+    document.getElementById("progress").value=percent;
+}
+
+    log("Flash Complete ✔");
+
+    // GO
+    if(!(await sendCommand(CMD_GO))){log("GO fail");return;}
+
+    let goAddr=new Uint8Array(5);
+    goAddr[0]=(START_ADDR>>24)&0xFF;
+    goAddr[1]=(START_ADDR>>16)&0xFF;
+    goAddr[2]=(START_ADDR>>8)&0xFF;
+    goAddr[3]=(START_ADDR)&0xFF;
+    goAddr[4]=goAddr[0]^goAddr[1]^goAddr[2]^goAddr[3];
+
+    await writer.write(goAddr);
+    await waitAck();
+
+    log("🎉 DONE");
+   
+     await resetMCU();
+
+}
+
+async function resetMCU(){
+    await port.setSignals({dataTerminalReady:true});
+    await sleep(500);
+    await port.setSignals({requestToSend:true});
+    await sleep(300);
+    await port.setSignals({requestToSend:false});
+    log("Reset pulse sent");
+}
+
+function sleep(ms){return new Promise(r=>setTimeout(r,ms));}
+
+</script>
+</body>
+</html>
